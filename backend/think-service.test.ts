@@ -17,7 +17,7 @@ import { transcriptIO, type TranscriptIO } from './think/transcript-file';
 import type { TranscriptRuntime } from './think/transcript';
 import { parseThinkConfig } from './think/config';
 import { ThinkStateError, type RegisteredConversation, type StoredCommand, type ThinkStateStore } from './think/state';
-import type { CommandReceipt } from './think/contract';
+import type { CommandReceipt, ConversationState } from './think/contract';
 import { serverLogger } from '../src/server/logger';
 
 const epoch = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -521,7 +521,7 @@ describe('Phase 3 authenticated content transfer', () => {
     expect(value).toMatchObject({ error: { code: expect.stringMatching(/content|transfer|range|stale|invalid/i) } });
   }
 
-  async function reclaimedFixture(holdTranscriptRead = false) {
+  async function reclaimedFixture(signal: AbortSignal, holdTranscriptRead = false) {
     const x = await fixture('fixture original remains protected');
     const releaseRead = deferred<void>();
     try {
@@ -564,11 +564,22 @@ describe('Phase 3 authenticated content transfer', () => {
         expect(x.f.getMessage).not.toHaveBeenCalled();
         releaseRead.resolve();
       }
+      // Canonical publication invalidates any earlier sync claim. The watch registers
+      // before taking its snapshot, so it also catches a sync that finishes during setup.
+      const watch = await x.f.service.watch(a.conversationId);
+      if (!watch) throw new Error('fixture conversation watch missing');
+      try {
+        signal.throwIfAborted();
+        signal.addEventListener('abort', watch.close, { once: true });
+        let state: ConversationState | null = watch.snapshot;
+        while (state && state.transcript?.state !== 'up-to-date') state = await watch.next();
+        expect(state?.transcript?.state).toBe('up-to-date');
+      } finally {
+        signal.removeEventListener('abort', watch.close);
+        watch.close();
+      }
       const transcript = join(x.root, 'vault', 'Conversations', 'Memory Loop', `think-${a.conversationId}.md`);
-      await vi.waitFor(async () => {
-        expect(await readFile(transcript, 'utf8')).toContain(text);
-        expect((await x.f.service.conversation(a.conversationId))?.transcript?.state).toBe('up-to-date');
-      });
+      expect(await readFile(transcript, 'utf8')).toContain(text);
       x.advance(1000);
       await vi.advanceTimersByTimeAsync(6000);
       await vi.waitFor(() => expect(evictions).toContainEqual({ ref: canonical, result: 'evicted' }));
@@ -581,19 +592,19 @@ describe('Phase 3 authenticated content transfer', () => {
     } catch (error) { releaseRead.resolve(); await x.close(); throw error; }
   }
 
-  it('defers reclamation while the transcript reads canonical bytes and reclaims after synchronization', async () => {
+  it('defers reclamation while the transcript reads canonical bytes and reclaims after synchronization', async ({ signal }) => {
     vi.useFakeTimers();
     let x: Awaited<ReturnType<typeof reclaimedFixture>> | undefined;
-    try { x = await reclaimedFixture(true); }
+    try { x = await reclaimedFixture(signal, true); }
     finally { try { await x?.close(); } finally { vi.useRealTimers(); } }
   }, 15000);
 
-  it('reclaims verified canonical bytes on maintenance and coalesces concurrent rehydration with independent readers', async () => {
+  it('reclaims verified canonical bytes on maintenance and coalesces concurrent rehydration with independent readers', async ({ signal }) => {
     vi.useFakeTimers();
     let x: Awaited<ReturnType<typeof reclaimedFixture>> | undefined;
     const readback = deferred<SessionMessageGetOutput>();
     try {
-      x = await reclaimedFixture();
+      x = await reclaimedFixture(signal);
       x.f.getMessage.mockImplementationOnce(() => readback.promise);
       const first = x.request(x.path(x.canonical, 0));
       const second = x.request(x.path(x.canonical, 0));
@@ -632,13 +643,13 @@ describe('Phase 3 authenticated content transfer', () => {
     } finally { try { await x?.close(); } finally { vi.useRealTimers(); } }
   }, 15000);
 
-  it.each(['digest', 'wrong-id', 'wrong-type', 'wrong-ordinal', 'missing'] as const)('returns a content-level error without candidate bytes for %s rehydration', async failure => {
+  it.for(['digest', 'wrong-id', 'wrong-type', 'wrong-ordinal', 'missing'] as const)('returns a content-level error without candidate bytes for %s rehydration', { timeout: 15000 }, async (failure, { signal }) => {
     vi.useFakeTimers();
     let x: Awaited<ReturnType<typeof reclaimedFixture>> | undefined;
     const watchAbort = new AbortController();
     let watchReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
-      x = await reclaimedFixture();
+      x = await reclaimedFixture(signal);
       if (failure === 'missing') {
         const watch = await x.request(`${x.base}/events`, { signal: watchAbort.signal });
         expect(watch.status).toBe(200);
@@ -670,15 +681,15 @@ describe('Phase 3 authenticated content transfer', () => {
         expect(new TextDecoder().decode(next?.value)).toContain('event: revision');
       }
     } finally { watchAbort.abort(); if (watchReader) void watchReader.cancel().catch(() => {}); try { await x?.close(); } finally { vi.useRealTimers(); } }
-  }, 15000);
+  });
 
-  it('does not resurrect reclaimed files when shutdown interrupts an owned rehydration', async () => {
+  it('does not resurrect reclaimed files when shutdown interrupts an owned rehydration', async ({ signal: testSignal }) => {
     vi.useFakeTimers();
     let x: Awaited<ReturnType<typeof reclaimedFixture>> | undefined;
     const readback = deferred<SessionMessageGetOutput>();
     let closed = false;
     try {
-      x = await reclaimedFixture();
+      x = await reclaimedFixture(testSignal);
       x.f.getMessage.mockImplementationOnce(() => readback.promise);
       const response = x.request(x.path(x.canonical, 0));
       await vi.waitFor(() => expect(x?.f.getMessage).toHaveBeenCalledOnce());
